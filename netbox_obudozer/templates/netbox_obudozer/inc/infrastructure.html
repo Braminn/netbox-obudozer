@@ -13,8 +13,8 @@
                 кластеров: <strong>{{ vc.totals.clusters }}</strong>
                 · хостов: <strong>{{ vc.totals.hosts }}</strong>{% if vc.totals.hosts_active < vc.totals.hosts %} <span class="text-warning">({{ vc.totals.hosts_active }} в работе)</span>{% endif %}
                 · ядер: <strong>{{ vc.totals.cores }}</strong>
-                · ВМ: <a href="{{ vc.vm_url }}"><strong>{{ vc.totals.vm.total }}</strong></a>
-                (<a href="{{ vc.vm_url }}&status=active" class="text-success">{{ vc.totals.vm.active }}</a>{% if vc.totals.vm.failed %} / <a href="{{ vc.vm_url }}&status=failed" class="text-danger">{{ vc.totals.vm.failed }} недоступно</a>{% endif %})
+                · ВМ: <a href="{{ vc.vm_total_url }}"><strong>{{ vc.totals.vm.total }}</strong></a>
+                (<a href="{{ vc.vm_url }}&status=active" class="text-success" title="Включены">{{ vc.totals.vm.active }}</a>)
                 {% if vc.totals.problem_vms %}· с проблемами: <a href="{{ vc.problems_url }}" class="text-danger fw-bold">{{ vc.totals.problem_vms }}</a>{% endif %}
             </span>
             {% else %}
@@ -70,11 +70,10 @@
                             {% include 'netbox_obudozer/inc/resource_bar.html' with label='CPU' bar=c.bars.cpu hint='Выделенные vCPU включённых ВМ к физическим ядрам' %}
                             {% include 'netbox_obudozer/inc/resource_bar.html' with label='Память' bar=c.bars.memory hint='Память включённых ВМ к физической памяти хостов' %}
                             {% include 'netbox_obudozer/inc/resource_bar.html' with label='Диски ВМ' bar=c.bars.disk hint='Размер дисков включённых ВМ к ёмкости datastore кластера' %}
-                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='Datastore занято' bar=c.bars.datastore hint='Фактически занятое место на datastore кластера' %}
 
                             <div class="small mt-3">
                                 <span class="text-muted">ВМ:</span>
-                                <a href="{{ c.vm_url }}" class="fw-bold">{{ c.vm.total }}</a>
+                                <a href="{{ c.vm_total_url }}" class="fw-bold">{{ c.vm.total }}</a>
                                 <span class="ms-2" title="Включены">
                                     <i class="mdi mdi-circle text-success"></i>
                                     <a href="{{ c.vm_url }}&status=active">{{ c.vm.active }}</a>
@@ -83,12 +82,6 @@
                                 <span class="ms-2" title="Выключены">
                                     <i class="mdi mdi-circle-outline text-secondary"></i>
                                     <a href="{{ c.vm_url }}&status=offline" class="text-muted">{{ c.vm.offline }}</a>
-                                </span>
-                                {% endif %}
-                                {% if c.vm.failed %}
-                                <span class="ms-2" title="Недоступны (нет в vCenter)">
-                                    <i class="mdi mdi-close-circle text-danger"></i>
-                                    <a href="{{ c.vm_url }}&status=failed" class="text-danger">{{ c.vm.failed }}</a>
                                 </span>
                                 {% endif %}
                             </div>
@@ -116,8 +109,10 @@
         </div>
 
         <div class="card-footer small text-muted">
-            Выделено — по включённым ВМ. CPU: 100% полоски = {{ infrastructure.cpu_limit }}:1 vCPU на ядро.
+            Выделено — по включённым ВМ; недоступные (удалённые из vCenter) ВМ не учитываются.
+            CPU: 100% полоски = {{ infrastructure.cpu_limit }}:1 vCPU на ядро.
             «Диски ВМ» кластера сравниваются с его datastore; общий datastore нескольких кластеров учитывается в каждом из них.
+            «Datastore занято» — по vCenter целиком, по уникальным datastore.
             {% if vc.synced %}Ёмкость на {{ vc.synced|date:"d.m.Y H:i" }}.{% endif %}
         </div>
     </div>

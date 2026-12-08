@@ -26,6 +26,11 @@ LEVEL_DANGER = 90
 # заполнения полоски CPU. Переопределяется PLUGINS_CONFIG['cpu_overcommit_limit'].
 CPU_OVERCOMMIT_LIMIT_DEFAULT = 4
 
+# Учитываемые статусы ВМ. failed (ВМ пропала из vCenter) — лишь память об
+# удалённых ВМ, в блоке не показывается и в «всего» не входит.
+LIVE_STATUSES = ('active', 'offline')
+LIVE_STATUS_FILTER = ''.join(f'&status={s}' for s in LIVE_STATUSES)
+
 
 def _level(percent):
     if percent >= LEVEL_DANGER:
@@ -78,14 +83,12 @@ def _cpu_overcommit_limit():
     return config.get('cpu_overcommit_limit') or CPU_OVERCOMMIT_LIMIT_DEFAULT
 
 
-def _resource_bars(vcpus, memory, disk, cores, memory_total, storage_capacity, storage_free, cpu_limit):
-    """Набор полосок для карточки кластера или заголовка vCenter."""
+def _resource_bars(vcpus, memory, disk, cores, memory_total, storage_capacity):
+    """Полоски выделенных ресурсов для карточки кластера или заголовка vCenter."""
     return {
-        'cpu': _cpu_bar(vcpus, cores, cpu_limit),
+        'cpu': _cpu_bar(vcpus, cores, _cpu_overcommit_limit()),
         'memory': _bar(memory, memory_total, format_memory),
         'disk': _bar(disk, storage_capacity, format_disk),
-        'datastore': _bar(storage_capacity - storage_free, storage_capacity, format_disk)
-        if storage_capacity else None,
     }
 
 
@@ -101,7 +104,6 @@ def infrastructure_overview():
     from .problems import VM_TARGET
     from .vmware import get_vcenters
 
-    cpu_limit = _cpu_overcommit_limit()
     vm_list_url = reverse('virtualization:virtualmachine_list')
 
     vcenter_names = [vc['name'] for vc in get_vcenters()]
@@ -120,10 +122,10 @@ def infrastructure_overview():
             .filter(cluster_id__in=cluster_ids)
             .values('cluster_id')
             .annotate(
-                total=Count('id'),
+                # failed — память об удалённых из vCenter ВМ, в мониторинге не участвуют
+                total=Count('id', filter=Q(status__in=LIVE_STATUSES)),
                 active=Count('id', filter=Q(status='active')),
                 offline=Count('id', filter=Q(status='offline')),
-                failed=Count('id', filter=Q(status='failed')),
                 vcpus=Sum('vcpus', filter=Q(status='active')),
                 memory=Sum('memory', filter=Q(status='active')),
             )
@@ -163,16 +165,16 @@ def infrastructure_overview():
             _cluster_card(
                 cluster, vm_stats.get(cluster.pk, {}), _int(disk_stats.get(cluster.pk)),
                 problem_counts.get(cluster.pk, {}), problem_vms.get(cluster.pk, 0),
-                VM_TARGET, vm_list_url, cpu_limit,
+                VM_TARGET, vm_list_url,
             )
             for cluster in (clusters_by_group.get(group.pk, []) if group else [])
         ]
-        vcenters.append(_vcenter_block(name, group, cards, vm_list_url, cpu_limit))
+        vcenters.append(_vcenter_block(name, group, cards, vm_list_url))
 
-    return {'cpu_limit': cpu_limit, 'vcenters': vcenters}
+    return {'cpu_limit': _cpu_overcommit_limit(), 'vcenters': vcenters}
 
 
-def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target, vm_list_url, cpu_limit):
+def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target, vm_list_url):
     """Данные карточки одного кластера."""
     cf = cluster.custom_field_data or {}
     base_url = f'{vm_list_url}?cluster_id={cluster.pk}'
@@ -202,17 +204,16 @@ def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target
         'bars': _resource_bars(
             vcpus, memory, disk,
             _int(cf.get('vc_cpu_cores')), _int(cf.get('vc_memory_mb')),
-            _int(cf.get('vc_storage_capacity_mb')), _int(cf.get('vc_storage_free_mb')),
-            cpu_limit,
+            _int(cf.get('vc_storage_capacity_mb')),
         ),
 
         'vm': {
             'total': _int(stats.get('total')),
             'active': _int(stats.get('active')),
             'offline': _int(stats.get('offline')),
-            'failed': _int(stats.get('failed')),
         },
         'vm_url': base_url,
+        'vm_total_url': base_url + LIVE_STATUS_FILTER,
 
         'problem_vms': problem_vm_count,
         'problems_url': f'{base_url}&status=active&cf_{target.field}__empty=false',
@@ -229,12 +230,13 @@ def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target
     }
 
 
-def _vcenter_block(name, group, cards, vm_list_url, cpu_limit):
+def _vcenter_block(name, group, cards, vm_list_url):
     """Секция vCenter: итоги по всем его кластерам + карточки."""
     from .problems import VM_TARGET
 
     group_cf = (group.custom_field_data or {}) if group else {}
-    vm_url = f'{vm_list_url}?cluster_group_id={group.pk}' if group else None
+    storage_capacity = _int(group_cf.get('vc_storage_capacity_mb'))
+    vm_url =f'{vm_list_url}?cluster_group_id={group.pk}' if group else None
 
     def total(key):
         return sum(card['raw'][key] for card in cards)
@@ -244,6 +246,7 @@ def _vcenter_block(name, group, cards, vm_list_url, cpu_limit):
         'group': group,
         'url': group.get_absolute_url() if group else None,
         'vm_url': vm_url,
+        'vm_total_url': vm_url + LIVE_STATUS_FILTER if group else None,
         'problems_url': f'{vm_url}&status=active&cf_{VM_TARGET.field}__empty=false' if group else None,
         'synced': parse_datetime(group_cf['vc_capacity_synced']) if group_cf.get('vc_capacity_synced') else None,
         'clusters': cards,
@@ -254,15 +257,21 @@ def _vcenter_block(name, group, cards, vm_list_url, cpu_limit):
             'cores': total('cores'),
             'vm': {
                 key: sum(card['vm'][key] for card in cards)
-                for key in ('total', 'active', 'offline', 'failed')
+                for key in ('total', 'active', 'offline')
             },
             'problem_vms': sum(card['problem_vms'] for card in cards),
             # Хранилище — из ClusterGroup: посчитано по уникальным datastore
-            'bars': _resource_bars(
-                total('vcpus'), total('memory'), total('disk'),
-                total('cores'), total('memory_total'),
-                _int(group_cf.get('vc_storage_capacity_mb')), _int(group_cf.get('vc_storage_free_mb')),
-                cpu_limit,
-            ),
+            'bars': {
+                **_resource_bars(
+                    total('vcpus'), total('memory'), total('disk'),
+                    total('cores'), total('memory_total'), storage_capacity,
+                ),
+                # Фактическая занятость datastore — только по vCenter целиком:
+                # у кластеров общий datastore дал бы одинаковую цифру в нескольких карточках
+                'datastore': _bar(
+                    storage_capacity - _int(group_cf.get('vc_storage_free_mb')),
+                    storage_capacity, format_disk,
+                ),
+            },
         },
     }
