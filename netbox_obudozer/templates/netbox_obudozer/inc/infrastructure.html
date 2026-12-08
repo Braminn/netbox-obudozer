@@ -11,6 +11,7 @@
             {% if vc.group %}
             <span class="small text-muted">
                 кластеров: <strong>{{ vc.totals.clusters }}</strong>
+                {% if vc.totals.standalone_hosts %}· отдельных ESXi-хостов: <strong>{{ vc.totals.standalone_hosts }}</strong>{% endif %}
                 · хостов: <strong>{{ vc.totals.hosts }}</strong>{% if vc.totals.hosts_active < vc.totals.hosts %} <span class="text-warning">({{ vc.totals.hosts_active }} в работе)</span>{% endif %}
                 · ядер: <strong>{{ vc.totals.cores }}</strong>
                 · ВМ: <a href="{{ vc.vm_total_url }}"><strong>{{ vc.totals.vm.total }}</strong></a>
@@ -29,7 +30,7 @@
         <div class="card-body border-bottom">
             <div class="row">
                 <div class="col-lg-3 col-md-6">
-                    {% include 'netbox_obudozer/inc/resource_bar.html' with label='CPU' bar=vc.totals.bars.cpu hint='Выделенные vCPU включённых ВМ к физическим ядрам' %}
+                    {% include 'netbox_obudozer/inc/resource_bar.html' with label='Логические процессоры' bar=vc.totals.bars.cpu used_unit='vCPU' hint='vCPU включённых ВМ / логические процессоры всех хостов vCenter' %}
                 </div>
                 <div class="col-lg-3 col-md-6">
                     {% include 'netbox_obudozer/inc/resource_bar.html' with label='Память' bar=vc.totals.bars.memory hint='Память включённых ВМ к физической памяти хостов' %}
@@ -49,11 +50,16 @@
                 {% for c in vc.clusters %}
                 <div class="col-xxl-3 col-xl-4 col-md-6 mb-3">
                     <div class="card h-100 mb-0">
-                        <div class="card-header d-flex justify-content-between align-items-center">
-                            <a href="{{ c.url }}"><strong>{{ c.name }}</strong></a>
+                        <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                            <div>
+                                <a href="{{ c.url }}"><strong>{{ c.name }}</strong></a>
+                                {% if c.is_cluster is False %}
+                                <div class="small text-muted">Отдельный ESXi-хост</div>
+                                {% endif %}
+                            </div>
                             {% if c.has_capacity %}
-                            <span class="small text-muted" title="Ядер: {{ c.cores }}, потоков: {{ c.threads }}">
-                                <i class="mdi mdi-server"></i> {{ c.hosts }}
+                            <span class="small text-muted">
+                                <i class="mdi mdi-server"></i> {% if c.hosts == 1 %}1 хост{% else %}Хостов: {{ c.hosts }}{% endif %}
                                 {% if c.hosts_active < c.hosts %}<span class="text-warning">({{ c.hosts_active }} в работе)</span>{% endif %}
                                 · {{ c.cores }} ядер
                             </span>
@@ -67,7 +73,7 @@
                             </div>
                             {% endif %}
 
-                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='CPU' bar=c.bars.cpu hint='Выделенные vCPU включённых ВМ к физическим ядрам' %}
+                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='Логические процессоры' bar=c.bars.cpu used_unit='vCPU' hint='vCPU включённых ВМ / логические процессоры хостов' %}
                             {% include 'netbox_obudozer/inc/resource_bar.html' with label='Память' bar=c.bars.memory hint='Память включённых ВМ к физической памяти хостов' %}
                             {% include 'netbox_obudozer/inc/resource_bar.html' with label='Диски ВМ' bar=c.bars.disk hint='Размер дисков включённых ВМ к ёмкости datastore кластера' %}
 
@@ -104,13 +110,13 @@
                 {% endfor %}
             </div>
             {% else %}
-            <div class="text-muted text-center py-3">Нет кластеров.</div>
+            <div class="text-muted text-center py-3">Нет кластеров и отдельных ESXi-хостов.</div>
             {% endif %}
         </div>
 
         <div class="card-footer small text-muted">
             Выделено — по включённым ВМ; недоступные (удалённые из vCenter) ВМ не учитываются.
-            CPU: 100% полоски = {{ infrastructure.cpu_limit }}:1 vCPU на ядро.
+            100% на полоске логических процессоров означает один vCPU на логический процессор хоста.
             «Диски ВМ» кластера сравниваются с его datastore; общий datastore нескольких кластеров учитывается в каждом из них.
             «Datastore занято» — по vCenter целиком, по уникальным datastore.
             {% if vc.synced %}Ёмкость на {{ vc.synced|date:"d.m.Y H:i" }}.{% endif %}

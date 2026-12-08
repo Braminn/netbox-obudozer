@@ -22,10 +22,6 @@ from .resources import format_disk, format_memory
 LEVEL_WARNING = 70
 LEVEL_DANGER = 90
 
-# Коэффициент overcommit vCPU к физическим ядрам, который считается 100%
-# заполнения полоски CPU. Переопределяется PLUGINS_CONFIG['cpu_overcommit_limit'].
-CPU_OVERCOMMIT_LIMIT_DEFAULT = 4
-
 # Учитываемые статусы ВМ. failed (ВМ пропала из vCenter) — лишь память об
 # удалённых ВМ, в блоке не показывается и в «всего» не входит.
 LIVE_STATUSES = ('active', 'offline')
@@ -54,39 +50,14 @@ def _bar(used, total, fmt):
     }
 
 
-def _cpu_bar(vcpus, cores, limit):
-    """
-    Полоска CPU: выделенные vCPU к физическим ядрам. 100% ширины = limit:1,
-    поэтому цвет показывает близость к допустимому overcommit.
-    """
-    if not cores:
-        return None
-    ratio = vcpus / cores
-    percent = ratio * 100 / limit
-    return {
-        'ratio': f'{ratio:.1f}',
-        'percent': round(percent),
-        'width': min(round(percent), 100),
-        'level': _level(percent),
-        'used': vcpus,
-        'total': cores,
-    }
-
-
 def _int(value):
     return int(value or 0)
 
 
-def _cpu_overcommit_limit():
-    from django.conf import settings
-    config = settings.PLUGINS_CONFIG.get('netbox_obudozer', {})
-    return config.get('cpu_overcommit_limit') or CPU_OVERCOMMIT_LIMIT_DEFAULT
-
-
-def _resource_bars(vcpus, memory, disk, cores, memory_total, storage_capacity):
+def _resource_bars(vcpus, memory, disk, threads, memory_total, storage_capacity):
     """Полоски выделенных ресурсов для карточки кластера или заголовка vCenter."""
     return {
-        'cpu': _cpu_bar(vcpus, cores, _cpu_overcommit_limit()),
+        'cpu': _bar(vcpus, threads, str),
         'memory': _bar(memory, memory_total, format_memory),
         'disk': _bar(disk, storage_capacity, format_disk),
     }
@@ -97,7 +68,7 @@ def infrastructure_overview():
     Данные блока «Инфраструктура» в порядке PLUGINS_CONFIG['vcenters'].
 
     Returns:
-        dict: cpu_limit и vcenters — список {name, group, url, synced, totals,
+        dict: vcenters — список {name, group, url, synced, totals,
               clusters: [...]}; описание полей карточки — см. _cluster_card.
     """
     from virtualization.models import Cluster, ClusterGroup, VirtualDisk, VirtualMachine
@@ -171,7 +142,7 @@ def infrastructure_overview():
         ]
         vcenters.append(_vcenter_block(name, group, cards, vm_list_url))
 
-    return {'cpu_limit': _cpu_overcommit_limit(), 'vcenters': vcenters}
+    return {'vcenters': vcenters}
 
 
 def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target, vm_list_url):
@@ -181,16 +152,18 @@ def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target
 
     vcpus = _int(stats.get('vcpus'))
     memory = _int(stats.get('memory'))
+    threads = cf.get('vc_cpu_threads')
 
     return {
         'name': cluster.name,
         'url': cluster.get_absolute_url(),
+        'is_cluster': cf.get('vc_is_cluster'),
         'has_capacity': cf.get('vc_capacity_synced') is not None,
         'synced': parse_datetime(cf['vc_capacity_synced']) if cf.get('vc_capacity_synced') else None,
         'hosts': _int(cf.get('vc_hosts')),
         'hosts_active': _int(cf.get('vc_hosts_active')),
         'cores': _int(cf.get('vc_cpu_cores')),
-        'threads': _int(cf.get('vc_cpu_threads')),
+        'threads': threads,
 
         # Сырые значения — для суммы в заголовке vCenter
         'raw': {
@@ -203,7 +176,7 @@ def _cluster_card(cluster, stats, disk, problem_counts, problem_vm_count, target
 
         'bars': _resource_bars(
             vcpus, memory, disk,
-            _int(cf.get('vc_cpu_cores')), _int(cf.get('vc_memory_mb')),
+            threads, _int(cf.get('vc_memory_mb')),
             _int(cf.get('vc_storage_capacity_mb')),
         ),
 
@@ -241,6 +214,13 @@ def _vcenter_block(name, group, cards, vm_list_url):
     def total(key):
         return sum(card['raw'][key] for card in cards)
 
+    standalone_hosts = sum(card['is_cluster'] is False for card in cards)
+    cpu_threads = sum((card['threads'] or 0) for card in cards)
+    # Кластеры с неизвестной ёмкостью делают общий знаменатель неполным.
+    # Пустые кластеры, пропавшие из vCenter, в расчёте ёмкости не участвуют.
+    if any(card['threads'] is None and (card['has_capacity'] or card['vm']['active']) for card in cards):
+        cpu_threads = None
+
     return {
         'name': name,
         'group': group,
@@ -251,7 +231,8 @@ def _vcenter_block(name, group, cards, vm_list_url):
         'synced': parse_datetime(group_cf['vc_capacity_synced']) if group_cf.get('vc_capacity_synced') else None,
         'clusters': cards,
         'totals': {
-            'clusters': len(cards),
+            'clusters': len(cards) - standalone_hosts,
+            'standalone_hosts': standalone_hosts,
             'hosts': sum(card['hosts'] for card in cards),
             'hosts_active': sum(card['hosts_active'] for card in cards),
             'cores': total('cores'),
@@ -264,7 +245,7 @@ def _vcenter_block(name, group, cards, vm_list_url):
             'bars': {
                 **_resource_bars(
                     total('vcpus'), total('memory'), total('disk'),
-                    total('cores'), total('memory_total'), storage_capacity,
+                    cpu_threads, total('memory_total'), storage_capacity,
                 ),
                 # Фактическая занятость datastore — только по vCenter целиком:
                 # у кластеров общий datastore дал бы одинаковую цифру в нескольких карточках

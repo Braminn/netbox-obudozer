@@ -969,6 +969,7 @@ def sync_cluster_capacity(inventory: Dict, cluster_type: ClusterType, cluster_gr
 
         cluster.custom_field_data = cluster.custom_field_data or {}
         cluster.custom_field_data.update({
+            'vc_is_cluster': data['is_cluster'],
             'vc_hosts': data['hosts'],
             'vc_hosts_active': data['hosts_active'],
             'vc_cpu_cores': data['cpu_cores'],

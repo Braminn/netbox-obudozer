@@ -1,16 +1,11 @@
-{# Полоска ресурса. Параметры: label, bar (см. infrastructure._bar / _cpu_bar), hint #}
+{# Полоска ресурса. Параметры: label, bar, hint и необязательная единица used_unit #}
 <div class="mb-2">
     <div class="d-flex justify-content-between small">
         <span class="text-muted" {% if hint %}title="{{ hint }}"{% endif %}>{{ label }}</span>
         {% if bar %}
             <span>
-                {% if bar.ratio %}
-                    {{ bar.used }} vCPU / {{ bar.total }} ядер ·
-                    <strong class="text-{{ bar.level }}">{{ bar.ratio }}:1</strong>
-                {% else %}
-                    {{ bar.used }} / {{ bar.total }} ·
-                    <strong class="text-{{ bar.level }}">{{ bar.percent }}%</strong>
-                {% endif %}
+                {{ bar.used }}{% if used_unit %} {{ used_unit }}{% endif %} / {{ bar.total }} ·
+                <strong class="text-{{ bar.level }}">{{ bar.percent }}%</strong>
             </span>
         {% else %}
             <span class="text-muted">нет данных</span>

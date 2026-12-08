@@ -211,6 +211,11 @@ _CAPACITY_FIELD_DEFAULTS = {
 }
 
 _CLUSTER_FIELDS_SPEC = [
+    ('vc_is_cluster', {
+        'label': 'vCenter: кластер',
+        'type': 'boolean',
+        'description': 'Кластер vSphere (ClusterComputeResource). Нет — отдельный ESXi-хост.',
+    }),
     ('vc_hosts', {
         'label': 'vCenter: хостов',
         'type': 'integer',
@@ -227,9 +232,9 @@ _CLUSTER_FIELDS_SPEC = [
         'description': 'Физические ядра CPU всех хостов (summary.numCpuCores)',
     }),
     ('vc_cpu_threads', {
-        'label': 'vCenter: потоков CPU',
+        'label': 'vCenter: логических процессоров',
         'type': 'integer',
-        'description': 'Потоки CPU с учётом Hyper-Threading (summary.numCpuThreads)',
+        'description': 'Логические процессоры всех хостов с учётом Hyper-Threading (summary.numCpuThreads)',
     }),
     ('vc_cpu_mhz', {
         'label': 'vCenter: CPU, МГц',
