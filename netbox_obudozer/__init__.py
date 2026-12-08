@@ -53,6 +53,10 @@ class ObudozerPluginConfig(PluginConfig):
 
         # Кластеры (по имени), ВМ которых не учитываются в блоке проблем ВМ на дашборде
         'problems_exclude_clusters': ['Keysystems'],
+
+        # Блок «Инфраструктура» дашборда: какой overcommit vCPU к физическим
+        # ядрам считать 100% заполнения полоски CPU
+        'cpu_overcommit_limit': 4,
     }
     min_version = '4.4.0'
     template_extensions = 'template_extensions.template_extensions'

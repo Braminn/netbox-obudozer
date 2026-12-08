@@ -15,8 +15,10 @@ from django.utils import timezone
 from django.utils.text import slugify
 from virtualization.models import ClusterType, Cluster, ClusterGroup, VirtualMachine, VirtualDisk
 
-from .custom_fields import ensure_custom_fields, RESTORE_ORDER_FIELD, RESTORE_ORDER_DEFAULT
-from .vmware import get_vcenter_vms, test_vcenter_connection, get_vcenters
+from .custom_fields import (
+    ensure_custom_fields, RESTORE_ORDER_FIELD, RESTORE_ORDER_DEFAULT, CLUSTER_CAPACITY_FIELDS,
+)
+from .vmware import get_vcenter_inventory, test_vcenter_connection, get_vcenters
 
 
 def ensure_restore_order_default(vm) -> bool:
@@ -824,10 +826,16 @@ def sync_vcenter_vms(vc: Dict, logger=None) -> SyncResult:
         if logger:
             logger.info("  → Получение VM из vCenter...")
 
-        vcenter_vms = get_vcenter_vms(vc)
+        # ВМ и ёмкость кластеров — за одно подключение
+        inventory = get_vcenter_inventory(vc)
+        vcenter_vms = inventory['vms']
 
         if logger:
             logger.info(f"  ✓ Получено {len(vcenter_vms)} VM из vCenter")
+            if inventory['clusters'] is None:
+                logger.warning("  ⚠ Не удалось получить ёмкость кластеров (см. лог NetBox)")
+            else:
+                logger.info(f"  ✓ Получена ёмкость {len(inventory['clusters'])} кластеров/хостов")
 
         # Регистрируем новые версии ОС в реестре OperatingSystem (для отслеживания EOL).
         # Вспомогательная операция: её сбой не должен прерывать синхронизацию ВМ.
@@ -921,8 +929,83 @@ def sync_vcenter_vms(vc: Dict, logger=None) -> SyncResult:
         if logger:
             logger.error(f"  ❌ {str(e)}")
 
+    # Ёмкость кластеров — отдельной транзакцией: её сбой не откатывает ВМ
+    if inventory['clusters'] is not None:
+        try:
+            sync_cluster_capacity(inventory, cluster_type, cluster_group, logger=logger)
+        except Exception as e:
+            result.errors.append(f"Ошибка обновления ёмкости кластеров: {str(e)}")
+            if logger:
+                logger.error(f"  ❌ Ёмкость кластеров: {str(e)}")
+
     result.finish()
     return result
+
+
+@transaction.atomic
+def sync_cluster_capacity(inventory: Dict, cluster_type: ClusterType, cluster_group: ClusterGroup, logger=None):
+    """
+    Записывает ёмкость из vCenter в custom fields кластеров и ClusterGroup.
+
+    - Кластер создаётся для КАЖДОГО ComputeResource vCenter, даже без ВМ,
+      чтобы на дашборде были видны все кластеры.
+    - У кластеров группы, которых больше нет в vCenter, поля ёмкости очищаются.
+    - Запись через bulk_update/update — без changelog: свободное место на
+      datastore меняется каждый прогон, иначе журнал изменений засорялся бы
+      записями каждый час (тот же подход, что у полей проблем).
+
+    Args:
+        inventory: результат vmware.get_vcenter_inventory()
+        cluster_type: ClusterType для новых кластеров
+        cluster_group: ClusterGroup этого vCenter
+    """
+    synced_at = timezone.now().isoformat()
+    seen_ids = set()
+    to_update = []
+
+    for data in inventory['clusters']:
+        cluster = get_or_create_cluster(data['name'], cluster_type, cluster_group)
+        seen_ids.add(cluster.pk)
+
+        cluster.custom_field_data = cluster.custom_field_data or {}
+        cluster.custom_field_data.update({
+            'vc_hosts': data['hosts'],
+            'vc_hosts_active': data['hosts_active'],
+            'vc_cpu_cores': data['cpu_cores'],
+            'vc_cpu_threads': data['cpu_threads'],
+            'vc_cpu_mhz': data['cpu_mhz'],
+            'vc_memory_mb': data['memory_mb'],
+            'vc_storage_capacity_mb': data['storage_capacity_mb'],
+            'vc_storage_free_mb': data['storage_free_mb'],
+            'vc_capacity_synced': synced_at,
+        })
+        to_update.append(cluster)
+
+    stale = 0
+    for cluster in Cluster.objects.filter(group=cluster_group).exclude(pk__in=seen_ids):
+        cf = cluster.custom_field_data or {}
+        if any(cf.get(name) is not None for name in CLUSTER_CAPACITY_FIELDS):
+            for name in CLUSTER_CAPACITY_FIELDS:
+                cf[name] = None
+            cluster.custom_field_data = cf
+            to_update.append(cluster)
+            stale += 1
+
+    if to_update:
+        Cluster.objects.bulk_update(to_update, ['custom_field_data'])
+
+    # Итог по vCenter: хранилище по уникальным datastore (сумма кластеров дала бы дубли)
+    group_cf = ClusterGroup.objects.get(pk=cluster_group.pk).custom_field_data or {}
+    group_cf.update({
+        'vc_storage_capacity_mb': inventory['storage']['capacity_mb'],
+        'vc_storage_free_mb': inventory['storage']['free_mb'],
+        'vc_capacity_synced': synced_at,
+    })
+    ClusterGroup.objects.filter(pk=cluster_group.pk).update(custom_field_data=group_cf)
+
+    if logger:
+        logger.info(f"  ✓ Ёмкость обновлена: кластеров {len(seen_ids)}"
+                    + (f", очищено у пропавших из vCenter: {stale}" if stale else ""))
 
 
 def sync_all_vcenters(logger=None) -> List[SyncResult]:

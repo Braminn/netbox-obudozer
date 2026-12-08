@@ -301,168 +301,283 @@ def _extract_disk_info(devices):
     return disks
 
 
-def get_vcenter_vms(vc: Dict) -> List[Dict]:
+def _retrieve_properties(content, obj_type, path_set):
     """
-    Получает список виртуальных машин из VMware vCenter.
+    Получает свойства всех объектов заданного типа одним запросом PropertyCollector.
 
-    Использует PropertyCollector API для эффективного получения всех данных
-    одним запросом вместо множества отдельных запросов для каждой ВМ.
+    ContainerView от rootFolder рекурсивно охватывает весь инвентарь; подтипы
+    тоже попадают (vim.ComputeResource → и ClusterComputeResource).
+
+    Args:
+        content: ServiceContent (si.RetrieveContent())
+        obj_type: тип managed object (vim.VirtualMachine, vim.ComputeResource, ...)
+        path_set: список путей свойств
+
+    Returns:
+        List[Tuple[ManagedObject, Dict]]: пары (объект, {путь: значение}).
+        Незаданные в vCenter свойства в словаре отсутствуют.
+    """
+    container_view = content.viewManager.CreateContainerView(
+        content.rootFolder, [obj_type], True
+    )
+    try:
+        property_spec = vmodl.query.PropertyCollector.PropertySpec(
+            type=obj_type,
+            pathSet=path_set,
+        )
+        traversal_spec = vmodl.query.PropertyCollector.TraversalSpec(
+            type=vim.ContainerView,
+            path='view',
+            skip=False,
+        )
+        object_spec = vmodl.query.PropertyCollector.ObjectSpec(
+            obj=container_view,
+            skip=True,
+            selectSet=[traversal_spec],
+        )
+        filter_spec = vmodl.query.PropertyCollector.FilterSpec(
+            propSet=[property_spec],
+            objectSet=[object_spec],
+        )
+
+        result = content.propertyCollector.RetrievePropertiesEx(
+            specSet=[filter_spec],
+            options=vmodl.query.PropertyCollector.RetrieveOptions(),
+        )
+
+        # Собираем все объекты из всех страниц (если есть pagination)
+        objects = []
+        while result:
+            objects.extend(result.objects)
+            if result.token:
+                result = content.propertyCollector.ContinueRetrievePropertiesEx(token=result.token)
+            else:
+                break
+
+        return [
+            (obj.obj, {prop.name: prop.val for prop in (obj.propSet or [])})
+            for obj in objects
+        ]
+    finally:
+        container_view.Destroy()
+
+
+def _bytes_to_disk_mb(value) -> int:
+    """
+    Байты → десятичные МБ по той же формуле, что и диски ВМ (_extract_disk_info):
+    bytes / 1024^3 * 1000. Так ёмкость datastore и размеры VirtualDisk сравнимы.
+    """
+    return int((value or 0) / 1024 / 1024 / 1024 * 1000)
+
+
+def _collect_compute_resources(content) -> Dict:
+    """
+    Ёмкость кластеров (и standalone-хостов) vCenter.
+
+    Берётся vim.ComputeResource — базовый тип: ClusterComputeResource для
+    кластеров и ComputeResource для хоста вне кластера. Его имя совпадает с
+    тем, что ВМ получает в vcenter_cluster (runtime.host.parent.name), поэтому
+    кластер в NetBox находится по имени.
+
+    Datastore запрашиваются отдельным запросом (иначе по запросу на каждый).
+    Один datastore бывает подключён к нескольким кластерам, поэтому итог по
+    vCenter (storage) считается по уникальным datastore, а не суммой кластеров.
+
+    Returns:
+        Dict: {
+            'clusters': [{name, is_cluster, hosts, hosts_active, cpu_cores,
+                          cpu_threads, cpu_mhz, memory_mb,
+                          storage_capacity_mb, storage_free_mb}],
+            'storage': {capacity_mb, free_mb},
+        }
+        memory_mb — двоичные МБ (как VirtualMachine.memory),
+        storage_* — десятичные МБ (как VirtualDisk.size).
+    """
+    datastores = {}
+    for ds, props in _retrieve_properties(
+        content, vim.Datastore, ['summary.capacity', 'summary.freeSpace']
+    ):
+        datastores[ds._moId] = (
+            props.get('summary.capacity') or 0,
+            props.get('summary.freeSpace') or 0,
+        )
+
+    clusters = []
+    used_datastores = set()
+
+    for cr, props in _retrieve_properties(
+        content, vim.ComputeResource, ['name', 'summary', 'datastore']
+    ):
+        name = props.get('name')
+        if not name:
+            continue
+
+        summary = props.get('summary')
+        ds_ids = {ds._moId for ds in (props.get('datastore') or [])}
+        used_datastores |= ds_ids
+
+        capacity = sum(datastores.get(ds_id, (0, 0))[0] for ds_id in ds_ids)
+        free = sum(datastores.get(ds_id, (0, 0))[1] for ds_id in ds_ids)
+
+        clusters.append({
+            'name': name,
+            'is_cluster': isinstance(cr, vim.ClusterComputeResource),
+            'hosts': getattr(summary, 'numHosts', None),
+            'hosts_active': getattr(summary, 'numEffectiveHosts', None),
+            'cpu_cores': getattr(summary, 'numCpuCores', None),
+            'cpu_threads': getattr(summary, 'numCpuThreads', None),
+            'cpu_mhz': getattr(summary, 'totalCpu', None),
+            # totalMemory — байты → двоичные МБ
+            'memory_mb': int((getattr(summary, 'totalMemory', 0) or 0) / 1024 / 1024),
+            'storage_capacity_mb': _bytes_to_disk_mb(capacity),
+            'storage_free_mb': _bytes_to_disk_mb(free),
+        })
+
+    storage = {
+        'capacity_mb': _bytes_to_disk_mb(
+            sum(datastores.get(ds_id, (0, 0))[0] for ds_id in used_datastores)
+        ),
+        'free_mb': _bytes_to_disk_mb(
+            sum(datastores.get(ds_id, (0, 0))[1] for ds_id in used_datastores)
+        ),
+    }
+
+    logger.info(
+        f"Retrieved {len(clusters)} compute resources, {len(used_datastores)} datastores"
+    )
+    return {'clusters': clusters, 'storage': storage}
+
+
+def get_vcenter_inventory(vc: Dict) -> Dict:
+    """
+    Получает из vCenter ВМ и ёмкость кластеров за одно подключение.
+
+    Сбой сбора ёмкости не валит синхронизацию ВМ: в этом случае clusters и
+    storage равны None, и sync не трогает сохранённые ранее значения.
 
     Args:
         vc: Конфигурация vCenter из get_vcenters()
+
+    Returns:
+        Dict: {'vms': [...] (см. _collect_vms),
+               'clusters': [...] | None, 'storage': {...} | None
+               (см. _collect_compute_resources)}
+
+    Raises:
+        ValueError: Если не настроены учетные данные vCenter
+        Exception: При ошибке подключения или получения ВМ
+    """
+    si = None
+
+    try:
+        logger.info(f"Connecting to vCenter {vc['name']}...")
+        si = _connect_vcenter(vc)
+        content = si.RetrieveContent()
+
+        vms = _collect_vms(content)
+
+        try:
+            compute = _collect_compute_resources(content)
+        except Exception as e:
+            logger.warning(f"Failed to retrieve cluster capacity from vCenter {vc['name']}: {e}")
+            compute = {'clusters': None, 'storage': None}
+
+        logger.info(f"Successfully retrieved {len(vms)} VMs from vCenter {vc['name']} using PropertyCollector")
+        return {'vms': vms, **compute}
+
+    except Exception as e:
+        logger.error(f"Error retrieving data from vCenter {vc['name']}: {e}")
+        raise
+
+    finally:
+        if si:
+            try:
+                Disconnect(si)
+            except Exception:
+                pass
+
+
+def get_vcenter_vms(vc: Dict) -> List[Dict]:
+    """Только ВМ vCenter (обёртка над get_vcenter_inventory)."""
+    return get_vcenter_inventory(vc)['vms']
+
+
+def _collect_vms(content) -> List[Dict]:
+    """
+    Получает список виртуальных машин vCenter одним запросом PropertyCollector.
 
     Returns:
         List[Dict]: Список словарей с данными о VM, каждый содержит:
             - name (str): Имя виртуальной машины
             - state (str): Состояние VM ('running' или 'stopped')
             - vcenter_id (str): Уникальный идентификатор VM в vCenter (instanceUuid)
-
-    Raises:
-        ValueError: Если не настроены учетные данные vCenter
-        Exception: При ошибке подключения или получения данных
-
-    Example:
-        >>> vms = get_vcenter_vms(get_vcenters()[0])
-        >>> for vm in vms:
-        ...     print(f"{vm['name']}: {vm['state']}")
-        vm01: running
-        vm02: stopped
-        ...
+            - ... (vcpus, memory, disks, vcenter_cluster, OS и т.д.)
     """
     vms = []
-    si = None
 
-    try:
-        # Подключаемся к vCenter
-        logger.info(f"Connecting to vCenter {vc['name']}...")
-        si = _connect_vcenter(vc)
-        content = si.RetrieveContent()
+    logger.info("Retrieving VM properties from vCenter (single request)...")
+    all_objects = _retrieve_properties(
+        content,
+        vim.VirtualMachine,
+        ['name', 'runtime.powerState', 'config.instanceUuid', 'config.uuid', 'runtime.host',
+         'config.hardware.device', 'config.hardware.numCPU', 'config.hardware.memoryMB',
+         'guest.ipAddress', 'guest.toolsStatus', 'config.extraConfig', 'config.createDate'],
+    )
 
-        # Создаем container view для всех VirtualMachine объектов
-        container = content.rootFolder
-        container_view = content.viewManager.CreateContainerView(
-            container, [vim.VirtualMachine], True
-        )
+    # Обрабатываем результаты с прогресс-баром
+    logger.info(f"Processing {len(all_objects)} VMs...")
+    for _, props in tqdm(all_objects, desc="Processing VMs", unit="VM"):
+        try:
+            # Формируем данные ВМ
+            vm_data = {
+                'name': props.get('name', 'Unknown'),
+                'state': _map_power_state(props.get('runtime.powerState', 'poweredOff')),
+                'vcenter_id': props.get('config.instanceUuid') or props.get('config.uuid', ''),
+                'vcpus': props.get('config.hardware.numCPU'),
+                'memory': props.get('config.hardware.memoryMB'),
+                'ip_address': props.get('guest.ipAddress'),
+            }
 
-        # Определяем нужные свойства для получения
-        property_spec = vmodl.query.PropertyCollector.PropertySpec(
-            type=vim.VirtualMachine,
-            pathSet=['name', 'runtime.powerState', 'config.instanceUuid', 'config.uuid', 'runtime.host', 'config.hardware.device', 'config.hardware.numCPU', 'config.hardware.memoryMB', 'guest.ipAddress', 'guest.toolsStatus', 'config.extraConfig', 'config.createDate']
-        )
-
-        # Определяем объекты для запроса
-        traversal_spec = vmodl.query.PropertyCollector.TraversalSpec(
-            type=vim.ContainerView,
-            path='view',
-            skip=False
-        )
-
-        object_spec = vmodl.query.PropertyCollector.ObjectSpec(
-            obj=container_view,
-            skip=True,
-            selectSet=[traversal_spec]
-        )
-
-        # Создаем спецификацию фильтра
-        filter_spec = vmodl.query.PropertyCollector.FilterSpec(
-            propSet=[property_spec],
-            objectSet=[object_spec]
-        )
-
-        # Получаем ВСЕ свойства ВСЕХ ВМ одним запросом!
-        logger.info("Retrieving VM properties from vCenter (single request)...")
-        options = vmodl.query.PropertyCollector.RetrieveOptions()
-        result = content.propertyCollector.RetrievePropertiesEx(
-            specSet=[filter_spec],
-            options=options
-        )
-
-        # Собираем все объекты из всех страниц (если есть pagination)
-        all_objects = []
-        while result:
-            all_objects.extend(result.objects)
-            if result.token:
-                result = content.propertyCollector.ContinueRetrievePropertiesEx(token=result.token)
-            else:
-                break
-
-        # Обрабатываем результаты с прогресс-баром
-        logger.info(f"Processing {len(all_objects)} VMs...")
-        for obj in tqdm(all_objects, desc="Processing VMs", unit="VM"):
+            # Получаем имя кластера vCenter
             try:
-                # Собираем свойства в словарь
-                props = {}
-                for prop in obj.propSet:
-                    props[prop.name] = prop.val
-
-                # Формируем данные ВМ
-                vm_data = {
-                    'name': props.get('name', 'Unknown'),
-                    'state': _map_power_state(props.get('runtime.powerState', 'poweredOff')),
-                    'vcenter_id': props.get('config.instanceUuid') or props.get('config.uuid', ''),
-                    'vcpus': props.get('config.hardware.numCPU'),
-                    'memory': props.get('config.hardware.memoryMB'),
-                    'ip_address': props.get('guest.ipAddress'),
-                }
-
-                # Получаем имя кластера vCenter
-                try:
-                    host = props.get('runtime.host')
-                    if host and hasattr(host, 'parent') and hasattr(host.parent, 'name'):
-                        vm_data['vcenter_cluster'] = host.parent.name
-                    else:
-                        vm_data['vcenter_cluster'] = None
-                except Exception as e:
-                    logger.warning(f"Failed to get cluster for VM {vm_data['name']}: {e}")
+                host = props.get('runtime.host')
+                if host and hasattr(host, 'parent') and hasattr(host.parent, 'name'):
+                    vm_data['vcenter_cluster'] = host.parent.name
+                else:
                     vm_data['vcenter_cluster'] = None
-
-                # Получаем информацию о дисках
-                devices = props.get('config.hardware.device')
-                vm_data['disks'] = _extract_disk_info(devices)
-
-                # Получаем информацию о VMware Tools
-                vm_data['tools_status'] = props.get('guest.toolsStatus')
-
-                # Извлекаем данные из config.extraConfig
-                extra_config = props.get('config.extraConfig')
-                vm_data['vmtools_description'] = _extract_extraconfig_value(extra_config, 'guestinfo.vmtools.description')
-                vm_data['vmtools_version_number'] = _extract_extraconfig_value(extra_config, 'guestinfo.vmtools.versionNumber')
-
-                # Извлекаем детальную информацию об ОС из guestInfo.detailed.data
-                os_info = _extract_guestinfo_detailed_data(extra_config)
-                vm_data['os_pretty_name'] = os_info['prettyName']
-                vm_data['os_family_name'] = os_info['familyName']
-                vm_data['os_distro_name'] = os_info['distroName']
-                vm_data['os_distro_version'] = os_info['distroVersion']
-                vm_data['os_kernel_version'] = os_info['kernelVersion']
-                vm_data['os_bitness'] = os_info['bitness']
-
-                # Получаем дату создания VM (сохраняем как есть без преобразования)
-                vm_data['creation_date'] = props.get('config.createDate')
-
-                vms.append(vm_data)
-
             except Exception as e:
-                vm_name = props.get('name', 'unknown') if 'props' in locals() else 'unknown'
-                logger.warning(f"Failed to process VM {vm_name}: {e}")
-                continue
+                logger.warning(f"Failed to get cluster for VM {vm_data['name']}: {e}")
+                vm_data['vcenter_cluster'] = None
 
-        # Уничтожаем view
-        container_view.Destroy()
+            # Получаем информацию о дисках
+            devices = props.get('config.hardware.device')
+            vm_data['disks'] = _extract_disk_info(devices)
 
-        logger.info(f"Successfully retrieved {len(vms)} VMs from vCenter {vc['name']} using PropertyCollector")
+            # Получаем информацию о VMware Tools
+            vm_data['tools_status'] = props.get('guest.toolsStatus')
 
-    except Exception as e:
-        logger.error(f"Error retrieving VMs from vCenter {vc['name']}: {e}")
-        raise
+            # Извлекаем данные из config.extraConfig
+            extra_config = props.get('config.extraConfig')
+            vm_data['vmtools_description'] = _extract_extraconfig_value(extra_config, 'guestinfo.vmtools.description')
+            vm_data['vmtools_version_number'] = _extract_extraconfig_value(extra_config, 'guestinfo.vmtools.versionNumber')
 
-    finally:
-        # Отключаемся от vCenter
-        if si:
-            try:
-                Disconnect(si)
-            except:
-                pass
+            # Извлекаем детальную информацию об ОС из guestInfo.detailed.data
+            os_info = _extract_guestinfo_detailed_data(extra_config)
+            vm_data['os_pretty_name'] = os_info['prettyName']
+            vm_data['os_family_name'] = os_info['familyName']
+            vm_data['os_distro_name'] = os_info['distroName']
+            vm_data['os_distro_version'] = os_info['distroVersion']
+            vm_data['os_kernel_version'] = os_info['kernelVersion']
+            vm_data['os_bitness'] = os_info['bitness']
+
+            # Получаем дату создания VM (сохраняем как есть без преобразования)
+            vm_data['creation_date'] = props.get('config.createDate')
+
+            vms.append(vm_data)
+
+        except Exception as e:
+            logger.warning(f"Failed to process VM {props.get('name', 'unknown')}: {e}")
+            continue
 
     return vms
 

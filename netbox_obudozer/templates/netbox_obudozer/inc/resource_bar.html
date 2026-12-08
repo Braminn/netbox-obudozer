@@ -1,0 +1,25 @@
+{# Полоска ресурса. Параметры: label, bar (см. infrastructure._bar / _cpu_bar), hint #}
+<div class="mb-2">
+    <div class="d-flex justify-content-between small">
+        <span class="text-muted" {% if hint %}title="{{ hint }}"{% endif %}>{{ label }}</span>
+        {% if bar %}
+            <span>
+                {% if bar.ratio %}
+                    {{ bar.used }} vCPU / {{ bar.total }} ядер ·
+                    <strong class="text-{{ bar.level }}">{{ bar.ratio }}:1</strong>
+                {% else %}
+                    {{ bar.used }} / {{ bar.total }} ·
+                    <strong class="text-{{ bar.level }}">{{ bar.percent }}%</strong>
+                {% endif %}
+            </span>
+        {% else %}
+            <span class="text-muted">нет данных</span>
+        {% endif %}
+    </div>
+    <div class="progress" style="height: 6px;">
+        {% if bar %}
+        <div class="progress-bar bg-{{ bar.level }}" role="progressbar"
+             style="width: {{ bar.width }}%" aria-valuenow="{{ bar.width }}" aria-valuemin="0" aria-valuemax="100"></div>
+        {% endif %}
+    </div>
+</div>

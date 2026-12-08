@@ -1,0 +1,128 @@
+{# Блок «Инфраструктура»: vCenter → кластеры. Данные — infrastructure.infrastructure_overview() #}
+{% for vc in infrastructure.vcenters %}
+<div class="card mb-4">
+    <div class="card-header">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 w-100">
+            <a class="text-reset text-decoration-none" data-bs-toggle="collapse" href="#infra-vc-{{ forloop.counter }}"
+               role="button" aria-expanded="true" aria-controls="infra-vc-{{ forloop.counter }}">
+                <i class="mdi mdi-chevron-down"></i>
+                <strong><i class="mdi mdi-server-network"></i> {{ vc.name }}</strong>
+            </a>
+            {% if vc.group %}
+            <span class="small text-muted">
+                кластеров: <strong>{{ vc.totals.clusters }}</strong>
+                · хостов: <strong>{{ vc.totals.hosts }}</strong>{% if vc.totals.hosts_active < vc.totals.hosts %} <span class="text-warning">({{ vc.totals.hosts_active }} в работе)</span>{% endif %}
+                · ядер: <strong>{{ vc.totals.cores }}</strong>
+                · ВМ: <a href="{{ vc.vm_url }}"><strong>{{ vc.totals.vm.total }}</strong></a>
+                (<a href="{{ vc.vm_url }}&status=active" class="text-success">{{ vc.totals.vm.active }}</a>{% if vc.totals.vm.failed %} / <a href="{{ vc.vm_url }}&status=failed" class="text-danger">{{ vc.totals.vm.failed }} недоступно</a>{% endif %})
+                {% if vc.totals.problem_vms %}· с проблемами: <a href="{{ vc.problems_url }}" class="text-danger fw-bold">{{ vc.totals.problem_vms }}</a>{% endif %}
+            </span>
+            {% else %}
+            <span class="small text-muted">ещё не синхронизирован</span>
+            {% endif %}
+        </div>
+    </div>
+
+    {% if vc.group %}
+    <div class="collapse show" id="infra-vc-{{ forloop.counter }}">
+        {# Итог по vCenter #}
+        <div class="card-body border-bottom">
+            <div class="row">
+                <div class="col-lg-3 col-md-6">
+                    {% include 'netbox_obudozer/inc/resource_bar.html' with label='CPU' bar=vc.totals.bars.cpu hint='Выделенные vCPU включённых ВМ к физическим ядрам' %}
+                </div>
+                <div class="col-lg-3 col-md-6">
+                    {% include 'netbox_obudozer/inc/resource_bar.html' with label='Память' bar=vc.totals.bars.memory hint='Память включённых ВМ к физической памяти хостов' %}
+                </div>
+                <div class="col-lg-3 col-md-6">
+                    {% include 'netbox_obudozer/inc/resource_bar.html' with label='Диски ВМ' bar=vc.totals.bars.disk hint='Размер дисков включённых ВМ к ёмкости datastore' %}
+                </div>
+                <div class="col-lg-3 col-md-6">
+                    {% include 'netbox_obudozer/inc/resource_bar.html' with label='Datastore занято' bar=vc.totals.bars.datastore hint='Фактически занятое место на datastore' %}
+                </div>
+            </div>
+        </div>
+
+        <div class="card-body">
+            {% if vc.clusters %}
+            <div class="row">
+                {% for c in vc.clusters %}
+                <div class="col-xxl-3 col-xl-4 col-md-6 mb-3">
+                    <div class="card h-100 mb-0">
+                        <div class="card-header d-flex justify-content-between align-items-center">
+                            <a href="{{ c.url }}"><strong>{{ c.name }}</strong></a>
+                            {% if c.has_capacity %}
+                            <span class="small text-muted" title="Ядер: {{ c.cores }}, потоков: {{ c.threads }}">
+                                <i class="mdi mdi-server"></i> {{ c.hosts }}
+                                {% if c.hosts_active < c.hosts %}<span class="text-warning">({{ c.hosts_active }} в работе)</span>{% endif %}
+                                · {{ c.cores }} ядер
+                            </span>
+                            {% endif %}
+                        </div>
+                        <div class="card-body">
+                            {% if not c.has_capacity %}
+                            <div class="small text-muted mb-2">
+                                <i class="mdi mdi-information-outline"></i>
+                                Ёмкость не получена из vCenter — кластер отсутствует в vCenter или синхронизация ещё не запускалась.
+                            </div>
+                            {% endif %}
+
+                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='CPU' bar=c.bars.cpu hint='Выделенные vCPU включённых ВМ к физическим ядрам' %}
+                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='Память' bar=c.bars.memory hint='Память включённых ВМ к физической памяти хостов' %}
+                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='Диски ВМ' bar=c.bars.disk hint='Размер дисков включённых ВМ к ёмкости datastore кластера' %}
+                            {% include 'netbox_obudozer/inc/resource_bar.html' with label='Datastore занято' bar=c.bars.datastore hint='Фактически занятое место на datastore кластера' %}
+
+                            <div class="small mt-3">
+                                <span class="text-muted">ВМ:</span>
+                                <a href="{{ c.vm_url }}" class="fw-bold">{{ c.vm.total }}</a>
+                                <span class="ms-2" title="Включены">
+                                    <i class="mdi mdi-circle text-success"></i>
+                                    <a href="{{ c.vm_url }}&status=active">{{ c.vm.active }}</a>
+                                </span>
+                                {% if c.vm.offline %}
+                                <span class="ms-2" title="Выключены">
+                                    <i class="mdi mdi-circle-outline text-secondary"></i>
+                                    <a href="{{ c.vm_url }}&status=offline" class="text-muted">{{ c.vm.offline }}</a>
+                                </span>
+                                {% endif %}
+                                {% if c.vm.failed %}
+                                <span class="ms-2" title="Недоступны (нет в vCenter)">
+                                    <i class="mdi mdi-close-circle text-danger"></i>
+                                    <a href="{{ c.vm_url }}&status=failed" class="text-danger">{{ c.vm.failed }}</a>
+                                </span>
+                                {% endif %}
+                            </div>
+
+                            {% if c.problems %}
+                            <div class="mt-2">
+                                <a href="{{ c.problems_url }}" class="small text-danger text-decoration-none me-1" title="Активных ВМ с проблемами">
+                                    <i class="mdi mdi-alert"></i> {{ c.problem_vms }}
+                                </a>
+                                {% for p in c.problems %}
+                                <a href="{{ p.url }}" class="text-decoration-none">
+                                    <span class="badge text-bg-{{ p.color }} mb-1">{{ p.label }}: {{ p.count }}</span>
+                                </a>
+                                {% endfor %}
+                            </div>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% else %}
+            <div class="text-muted text-center py-3">Нет кластеров.</div>
+            {% endif %}
+        </div>
+
+        <div class="card-footer small text-muted">
+            Выделено — по включённым ВМ. CPU: 100% полоски = {{ infrastructure.cpu_limit }}:1 vCPU на ядро.
+            «Диски ВМ» кластера сравниваются с его datastore; общий datastore нескольких кластеров учитывается в каждом из них.
+            {% if vc.synced %}Ёмкость на {{ vc.synced|date:"d.m.Y H:i" }}.{% endif %}
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% empty %}
+<div class="alert alert-info">vCenter не настроены — задайте <code>vcenters</code> в PLUGINS_CONFIG.</div>
+{% endfor %}

@@ -199,6 +199,97 @@ def ensure_vm_custom_fields():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Cluster / ClusterGroup — ёмкость из vCenter (см. sync.sync_cluster_capacity)
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Заполняются при синхронизации, вручную не редактируются. Память — двоичные МБ
+# (как VirtualMachine.memory), хранилище — десятичные МБ (как VirtualDisk.size).
+_CAPACITY_FIELD_DEFAULTS = {
+    'required': False,
+    'ui_visible': 'if-set',
+    'ui_editable': 'no',
+}
+
+_CLUSTER_FIELDS_SPEC = [
+    ('vc_hosts', {
+        'label': 'vCenter: хостов',
+        'type': 'integer',
+        'description': 'Число хостов ESXi (summary.numHosts)',
+    }),
+    ('vc_hosts_active', {
+        'label': 'vCenter: хостов в работе',
+        'type': 'integer',
+        'description': 'Хосты, доступные для ВМ — без maintenance и отключённых (summary.numEffectiveHosts)',
+    }),
+    ('vc_cpu_cores', {
+        'label': 'vCenter: физических ядер',
+        'type': 'integer',
+        'description': 'Физические ядра CPU всех хостов (summary.numCpuCores)',
+    }),
+    ('vc_cpu_threads', {
+        'label': 'vCenter: потоков CPU',
+        'type': 'integer',
+        'description': 'Потоки CPU с учётом Hyper-Threading (summary.numCpuThreads)',
+    }),
+    ('vc_cpu_mhz', {
+        'label': 'vCenter: CPU, МГц',
+        'type': 'integer',
+        'description': 'Суммарная частота CPU (summary.totalCpu)',
+    }),
+    ('vc_memory_mb', {
+        'label': 'vCenter: память, МБ',
+        'type': 'integer',
+        'description': 'Физическая память всех хостов, двоичные МБ (summary.totalMemory)',
+    }),
+]
+
+# Поля, общие для Cluster и ClusterGroup: у группы (= vCenter) хранилище
+# посчитано по уникальным datastore, т.к. один datastore бывает у нескольких кластеров
+_SHARED_CAPACITY_FIELDS_SPEC = [
+    ('vc_storage_capacity_mb', {
+        'label': 'vCenter: ёмкость datastore, МБ',
+        'type': 'integer',
+        'description': 'Суммарная ёмкость подключённых datastore, десятичные МБ',
+    }),
+    ('vc_storage_free_mb', {
+        'label': 'vCenter: свободно на datastore, МБ',
+        'type': 'integer',
+        'description': 'Свободное место на подключённых datastore, десятичные МБ',
+    }),
+    ('vc_capacity_synced', {
+        'label': 'vCenter: ёмкость обновлена',
+        'type': 'datetime',
+        'description': 'Время последнего получения ёмкости из vCenter',
+    }),
+]
+
+# Имена всех полей ёмкости кластера — для очистки у кластеров, пропавших из vCenter
+CLUSTER_CAPACITY_FIELDS = [name for name, _ in _CLUSTER_FIELDS_SPEC + _SHARED_CAPACITY_FIELDS_SPEC]
+
+
+def ensure_cluster_custom_fields():
+    """Создаёт поля ёмкости и привязывает их к Cluster (и общие — к ClusterGroup)."""
+    from virtualization.models import Cluster, ClusterGroup
+
+    cluster_ct = ContentType.objects.get_for_model(Cluster)
+    group_ct = ContentType.objects.get_for_model(ClusterGroup)
+
+    for spec, object_types in (
+        (_CLUSTER_FIELDS_SPEC, [cluster_ct]),
+        (_SHARED_CAPACITY_FIELDS_SPEC, [cluster_ct, group_ct]),
+    ):
+        for name, defaults in spec:
+            field, _ = CustomField.objects.get_or_create(
+                name=name,
+                defaults={**_CAPACITY_FIELD_DEFAULTS, **defaults},
+            )
+            existing = set(field.object_types.all())
+            for ct in object_types:
+                if ct not in existing:
+                    field.object_types.add(ct)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Contact
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -292,6 +383,7 @@ def ensure_problems_fields():
 def ensure_custom_fields(logger=None):
     """Создаёт все custom fields плагина. Вызывается в фазе подготовки синхронизации."""
     ensure_vm_custom_fields()
+    ensure_cluster_custom_fields()
     ensure_contact_custom_fields()
     ensure_problems_fields()
 

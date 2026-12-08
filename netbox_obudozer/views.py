@@ -784,7 +784,10 @@ def dashboard_view(request):
         | Q(custom_field_data__nginx_status='loop')
     ).count()
 
+    from .infrastructure import infrastructure_overview
+
     return render(request, 'netbox_obudozer/dashboard.html', {
+        'infrastructure': infrastructure_overview(),
         'vm_total': vm_total,
         'vm_active': vm_active,
         'vm_without_service': vm_without_service,
