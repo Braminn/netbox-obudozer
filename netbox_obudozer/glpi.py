@@ -115,11 +115,14 @@ class GLPIClient:
         return response
 
     def items(self, resource):
-        seen = set()
-        expected_total = None
+        # Идём от новых ID к старым. Добавление и удаление записей не сдвигает
+        # границу следующей страницы, а Content-Range относится к текущему фильтру.
+        cursor = None
         while True:
-            start = len(seen)
-            response = self.get(resource, params={'start': start, 'limit': PAGE_SIZE, 'sort': 'id'})
+            params = {'start': 0, 'limit': PAGE_SIZE, 'sort': 'id:desc'}
+            if cursor is not None:
+                params['filter'] = f'id=lt={cursor}'
+            response = self.get(resource, params=params)
             rows = _read_json(response)
             if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
                 raise GLPIError(f'GLPI {resource}: неверный формат списка')
@@ -130,26 +133,24 @@ class GLPIClient:
             match = re.fullmatch(r'(\d+)-(-?\d+)/(\d+)', header)
             if match:
                 first, last, total = map(int, match.groups())
-                if first != start or min(last, total - 1) != start + len(rows) - 1:
+                if first != 0 or min(last, total - 1) != len(rows) - 1 or len(rows) > total:
                     raise GLPIError(f'GLPI {resource}: неполная страница')
-                if expected_total is not None and total != expected_total:
-                    raise GLPIError(f'GLPI {resource}: список изменился во время загрузки')
-                expected_total = total
-            elif header or response.status_code == 206 or start:
+                more = len(rows) < total
+                if more and not rows:
+                    raise GLPIError(f'GLPI {resource}: пустая промежуточная страница')
+            elif header or response.status_code == 206:
                 raise GLPIError(f'GLPI {resource}: некорректный Content-Range')
             else:
-                expected_total = len(rows)
+                more = len(rows) == PAGE_SIZE
 
             for row in rows:
                 item_id = str(row.get('id', ''))
-                if not item_id.isdecimal() or item_id in seen:
-                    raise GLPIError(f'GLPI {resource}: неверный или повторяющийся ID')
-                seen.add(item_id)
+                if not item_id.isdecimal() or (cursor is not None and int(item_id) >= cursor):
+                    raise GLPIError(f'GLPI {resource}: ID должны строго убывать. Проверьте сортировку и фильтр API')
+                cursor = int(item_id)
                 yield row
-            if len(seen) == expected_total:
+            if not more:
                 return
-            if not rows or len(seen) > expected_total:
-                raise GLPIError(f'GLPI {resource}: неверное количество записей')
 
 
 def _report_ips(response):
@@ -204,23 +205,29 @@ def _inventory_keys(logger):
             if name:
                 names.add(name)
 
-        for agent in client.items('Inventory/Agent'):
-            if agent['itemtype'] != 'Computer' or str(agent['items_id']) not in computer_ids:
-                continue
-            report = client.get(f"Inventory/Agent/{agent['id']}/InventoryFile", allow_missing=True)
+        agents = [
+            (agent['id'], agent.get('remote_address'))
+            for agent in client.items('Inventory/Agent')
+            if agent['itemtype'] == 'Computer' and str(agent['items_id']) in computer_ids
+        ]
+        logger.info(f'Получено компьютеров из GLPI — {len(computer_ids)}, связанных агентов — {len(agents)}')
+        for index, (agent_id, remote_address) in enumerate(agents, 1):
+            report = client.get(f'Inventory/Agent/{agent_id}/InventoryFile', allow_missing=True)
             if report is None:
                 missing_reports += 1
-                values = [agent.get('remote_address')]
+                values = [remote_address]
             else:
                 values = _report_ips(report)
             for value in values:
                 address = _normalize_ip(value)
                 if address is not None:
                     addresses.add(address)
+            if index % 100 == 0 or index == len(agents):
+                logger.info(f'Обработано агентов GLPI — {index} из {len(agents)}')
 
     if missing_reports:
         logger.warning(f'Нет отчёта у {missing_reports} агентов. Для них использован адрес подключения')
-    return names, addresses, len(computer_ids)
+    return names, addresses
 
 
 def _vm_matches(vm, names, addresses):
@@ -235,8 +242,7 @@ def _vm_matches(vm, names, addresses):
 
 
 def sync_glpi_agents(logger):
-    names, addresses, computer_count = _inventory_keys(logger)
-    logger.info(f'Получено компьютеров из GLPI — {computer_count}')
+    names, addresses = _inventory_keys(logger)
 
     stats = {'matched': 0, 'unmatched': 0, 'updated': 0}
     with transaction.atomic():
