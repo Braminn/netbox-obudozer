@@ -234,11 +234,8 @@ def _vm_matches(vm, names, addresses):
     if _normalize_name(vm.name) in names:
         return True
 
-    ip_values = [(vm.custom_field_data or {}).get('ip_address')]
-    ip_values.extend(ip.address for ip in (vm.primary_ip4, vm.primary_ip6) if ip is not None)
-    for interface in vm.interfaces.all():
-        ip_values.extend(ip.address for ip in interface.ip_addresses.all())
-    return any(_normalize_ip(value) in addresses for value in ip_values)
+    address = _normalize_ip((vm.custom_field_data or {}).get('ip_address'))
+    return address is not None and address in addresses
 
 
 def sync_glpi_agents(logger):
@@ -247,10 +244,7 @@ def sync_glpi_agents(logger):
     stats = {'matched': 0, 'unmatched': 0, 'updated': 0}
     with transaction.atomic():
         ensure_glpi_agent_field()
-        vms = (
-            VirtualMachine.objects.order_by('pk').select_for_update(of=('self',))
-            .select_related('primary_ip4', 'primary_ip6').prefetch_related('interfaces__ip_addresses')
-        )
+        vms = VirtualMachine.objects.order_by('pk').select_for_update(of=('self',))
         for vm in vms.iterator(chunk_size=500):
             matched = _vm_matches(vm, names, addresses)
             stats['matched' if matched else 'unmatched'] += 1
