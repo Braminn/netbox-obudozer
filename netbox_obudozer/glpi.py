@@ -68,6 +68,38 @@ class GLPIClient:
             raise GLPIError('GLPI OAuth не вернул access_token')
         self.authorization = {'Authorization': f'Bearer {token}'}
 
+    def _access_denied(self, resource, response):
+        message = f'GLPI {resource}: HTTP 403'
+        try:
+            error = response.json()
+        except ValueError:
+            return f'{message}. Ответ не в формате JSON. Проверьте доступ к API через прокси.'
+
+        if isinstance(error, dict):
+            code = error.get('status') or error.get('error')
+            if isinstance(code, str) and re.fullmatch(r'[A-Za-z_]{1,64}', code):
+                message += f' ({code})'
+
+        # Диагностика использует тот же токен. Ошибка /session не должна скрывать исходный отказ.
+        try:
+            session = self._request('GET', '/v2.3/session', headers=self.authorization)
+            if session.status_code != 200:
+                return f'{message}. Запрос /session вернул HTTP {session.status_code}. Проверьте scope api и доступ к API.'
+            data = _read_json(session)
+        except GLPIError:
+            return f'{message}. Не удалось получить активный профиль GLPI.'
+
+        profile = data.get('active_profile') if isinstance(data, dict) else None
+        if not isinstance(profile, dict):
+            return message
+        message += f". Активный профиль GLPI — {profile.get('name', '?')}."
+        right, label = ('computer', 'Компьютеры') if resource == 'Assets/Computer' else ('agent', 'Агенты')
+        rights = profile.get('rights')
+        value = rights.get(right) if isinstance(rights, dict) else None
+        if isinstance(value, int) and not value & 1:
+            return f'{message} Отсутствует право чтения «{label}». Проверьте профиль пользователя по умолчанию.'
+        return f'{message} Проверьте доступ к «{label}» в активной организации и scope api.'
+
     def get(self, resource, params=None, allow_missing=False):
         path = f'/v2.3/{resource}'
         response = self._request('GET', path, headers=self.authorization, params=params)
@@ -76,6 +108,8 @@ class GLPIClient:
             response = self._request('GET', path, headers=self.authorization, params=params)
         if allow_missing and response.status_code == 404:
             return None
+        if response.status_code == 403:
+            raise GLPIError(self._access_denied(resource, response))
         if response.status_code not in (200, 206):
             raise GLPIError(f'GLPI {resource}: HTTP {response.status_code}')
         return response
