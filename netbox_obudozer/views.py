@@ -8,6 +8,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import permission_required
 from django.http import JsonResponse
 from django.db.models import Count, Q, Sum
+from django.views.decorators.http import require_POST
 
 from netbox.views.generic import (
     ObjectListView,
@@ -20,7 +21,8 @@ from netbox.views.generic import (
 from utilities.views import register_model_view
 
 from .sync import get_sync_overview
-from .jobs import VCenterSyncJob
+from .glpi import missing_glpi_settings
+from .jobs import GLPISyncJob, VCenterSyncJob
 from .models import ObuServices, NginxDomain, OperatingSystem
 from .tables import ObuServicesTable, NginxDomainTable, OperatingSystemTable
 from .forms import ObuServicesForm, ObuServicesBulkEditForm, NginxDomainForm, NginxDomainFilterForm, OperatingSystemForm, OperatingSystemFilterForm
@@ -63,7 +65,22 @@ def sync_vcenter_view(request):
     # GET запрос - показываем статус синхронизации по каждому vCenter
     return render(request, 'netbox_obudozer/sync_status.html', {
         'overview': get_sync_overview(),
+        'glpi_missing': missing_glpi_settings(),
+        'glpi_job': GLPISyncJob.get_jobs().order_by('-pk').first(),
     })
+
+
+@permission_required('netbox_obudozer.view_vcentersyncaccess')
+@require_POST
+def sync_glpi_view(request):
+    missing = missing_glpi_settings()
+    if missing:
+        messages.error(request, f'В PLUGINS_CONFIG укажите {", ".join(missing)}')
+    else:
+        job = GLPISyncJob.enqueue_once(user=request.user, job_timeout=3600)
+        messages.info(request, f'Задача синхронизации GLPI #{job.pk}')
+
+    return redirect('plugins:netbox_obudozer:sync_vcenter')
 
 
 @permission_required('virtualization.view_virtualmachine')

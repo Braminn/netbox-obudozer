@@ -42,6 +42,14 @@ class ObudozerPluginConfig(PluginConfig):
         'sync_enabled': True,
         'auto_sync_interval': 3600,  # секунды (1 час)
 
+        # GLPI API v2.3, OAuth 2.0 Password Grant
+        'glpi_url': '',
+        'glpi_client_id': '',
+        'glpi_client_secret': '',
+        'glpi_username': '',
+        'glpi_password': '',
+        'glpi_verify_ssl': True,
+
         # Настройки GitLab
         'gitlab_url': '',
         'gitlab_token': '',

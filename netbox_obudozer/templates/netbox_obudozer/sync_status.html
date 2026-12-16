@@ -222,6 +222,45 @@
         </div>
     </div>
 
+    <div class="row mt-4">
+        <div class="col-12">
+            <div class="card">
+                <div class="card-header">
+                    <h5 class="card-title mb-0"><i class="mdi mdi-sync"></i> Синхронизация GLPI</h5>
+                </div>
+                <div class="card-body">
+                    <p class="text-muted">Обновляет поле «Агент GLPI установлен» по совпадению имени или IP-адреса ВМ.</p>
+                    {% if not glpi_missing %}
+                        <form method="post" action="{% url 'plugins:netbox_obudozer:sync_glpi' %}">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-secondary">
+                                <i class="mdi mdi-sync"></i> Синхронизировать GLPI
+                            </button>
+                        </form>
+                    {% else %}
+                        <p class="mb-0">Для OAuth 2.0 укажите <code>{{ glpi_missing|join:", " }}</code> в настройках плагина.</p>
+                    {% endif %}
+                    {% if glpi_job %}
+                        <p class="mt-3 mb-0">
+                            Последняя задача #{{ glpi_job.pk }} · {{ glpi_job.get_status_display }}
+                            {% if perms.core.view_job %}
+                                · <a href="{{ glpi_job.get_absolute_url }}">Журнал задачи</a>
+                            {% endif %}
+                        </p>
+                        {% if glpi_job.status == 'completed' %}
+                            <p class="mb-0">
+                                Найдено ВМ — {{ glpi_job.data.matched }}, совпадений нет — {{ glpi_job.data.unmatched }},
+                                обновлено — {{ glpi_job.data.updated }}.
+                            </p>
+                        {% elif glpi_job.error %}
+                            <p class="text-danger mb-0">{{ glpi_job.error }}</p>
+                        {% endif %}
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Пересчёт проблем услуг -->
     <div class="row mt-4">
         <div class="col-12">

@@ -13,6 +13,7 @@ urlpatterns = [
 
     # Синхронизация с vCenter
     path('sync-vcenter/', views.sync_vcenter_view, name='sync_vcenter'),
+    path('sync-glpi/', views.sync_glpi_view, name='sync_glpi'),
 
     # Синхронизация custom field obu_services
     path('sync-services-cf/', views.sync_services_cf_view, name='sync_services_cf'),

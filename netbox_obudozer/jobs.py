@@ -5,6 +5,7 @@
 """
 from netbox.jobs import JobRunner
 
+from .glpi import sync_glpi_agents
 from .problems import recalc_all_problems
 from .sync import sync_all_vcenters, sync_cluster_to_service
 
@@ -127,3 +128,17 @@ class VCenterSyncJob(JobRunner):
             # Критическая ошибка - логируем и пробрасываем исключение
             self.logger.error(f"❌ Критическая ошибка синхронизации: {str(e)}")
             raise
+
+
+class GLPISyncJob(JobRunner):
+    class Meta:
+        name = 'GLPI Agent Synchronization'
+        description = 'Сверка виртуальных машин с инвентаризацией GLPI'
+
+    def run(self, *args, **kwargs):
+        stats = sync_glpi_agents(self.logger)
+        self.job.data = stats
+        self.logger.info(
+            f"ВМ найдены в GLPI — {stats['matched']}, "
+            f"совпадений нет — {stats['unmatched']}, обновлено — {stats['updated']}"
+        )

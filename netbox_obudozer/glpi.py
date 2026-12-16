@@ -1,0 +1,223 @@
+"""Сверка виртуальных машин с инвентаризацией GLPI API v2.3."""
+import re
+from ipaddress import ip_interface
+from xml.etree import ElementTree
+
+import requests
+from django.conf import settings
+from django.db import transaction
+from virtualization.models import VirtualMachine
+
+from .custom_fields import GLPI_AGENT_FIELD, ensure_glpi_agent_field
+
+
+PAGE_SIZE = 100
+REQUIRED_SETTINGS = ('glpi_url', 'glpi_client_id', 'glpi_client_secret', 'glpi_username', 'glpi_password')
+
+
+class GLPIError(RuntimeError):
+    pass
+
+
+def missing_glpi_settings():
+    config = settings.PLUGINS_CONFIG.get('netbox_obudozer', {})
+    return [key for key in REQUIRED_SETTINGS if not config.get(key)]
+
+
+def _read_json(response):
+    try:
+        return response.json()
+    except ValueError:
+        raise GLPIError('GLPI вернул некорректный JSON') from None
+
+
+class GLPIClient:
+    def __init__(self, session, config):
+        self.session = session
+        self.session.verify = config.get('glpi_verify_ssl', True)
+        url = config['glpi_url'].strip().rstrip('/')
+        root, separator, version = url.partition('/api.php')
+        if separator and version not in ('', '/v2', '/v2.3'):
+            raise GLPIError('Укажите адрес GLPI или URL API с окончанием /api.php/v2.3')
+        self.api_url = root + '/api.php'
+        self.config = config
+        self._authenticate()
+
+    def _request(self, method, path, **kwargs):
+        try:
+            return self.session.request(
+                method, self.api_url + path, timeout=(5, 60), allow_redirects=False, **kwargs
+            )
+        except requests.RequestException as exc:
+            raise GLPIError(f'GLPI {path}: ошибка соединения ({type(exc).__name__})') from None
+
+    def _authenticate(self):
+        response = self._request('POST', '/token', data={
+            'grant_type': 'password',
+            'scope': 'api',
+            'client_id': self.config['glpi_client_id'],
+            'client_secret': self.config['glpi_client_secret'],
+            'username': self.config['glpi_username'],
+            'password': self.config['glpi_password'],
+        })
+        if response.status_code != 200:
+            raise GLPIError(f'GLPI OAuth: HTTP {response.status_code}. Проверьте клиент, Password Grant, scope api и учётную запись')
+        data = _read_json(response)
+        token = data.get('access_token') if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise GLPIError('GLPI OAuth не вернул access_token')
+        self.authorization = {'Authorization': f'Bearer {token}'}
+
+    def get(self, resource, params=None, allow_missing=False):
+        path = f'/v2.3/{resource}'
+        response = self._request('GET', path, headers=self.authorization, params=params)
+        if response.status_code == 401:
+            self._authenticate()
+            response = self._request('GET', path, headers=self.authorization, params=params)
+        if allow_missing and response.status_code == 404:
+            return None
+        if response.status_code not in (200, 206):
+            raise GLPIError(f'GLPI {resource}: HTTP {response.status_code}')
+        return response
+
+    def items(self, resource):
+        seen = set()
+        expected_total = None
+        while True:
+            start = len(seen)
+            response = self.get(resource, params={'start': start, 'limit': PAGE_SIZE, 'sort': 'id'})
+            rows = _read_json(response)
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise GLPIError(f'GLPI {resource}: неверный формат списка')
+
+            # GLPI может вернуть 0--1/0 для пустого списка и конец диапазона,
+            # равный total, если на последней странице не хватает одной записи.
+            header = response.headers.get('Content-Range', '')
+            match = re.fullmatch(r'(\d+)-(-?\d+)/(\d+)', header)
+            if match:
+                first, last, total = map(int, match.groups())
+                if first != start or min(last, total - 1) != start + len(rows) - 1:
+                    raise GLPIError(f'GLPI {resource}: неполная страница')
+                if expected_total is not None and total != expected_total:
+                    raise GLPIError(f'GLPI {resource}: список изменился во время загрузки')
+                expected_total = total
+            elif header or response.status_code == 206 or start:
+                raise GLPIError(f'GLPI {resource}: некорректный Content-Range')
+            else:
+                expected_total = len(rows)
+
+            for row in rows:
+                item_id = str(row.get('id', ''))
+                if not item_id.isdecimal() or item_id in seen:
+                    raise GLPIError(f'GLPI {resource}: неверный или повторяющийся ID')
+                seen.add(item_id)
+                yield row
+            if len(seen) == expected_total:
+                return
+            if not rows or len(seen) > expected_total:
+                raise GLPIError(f'GLPI {resource}: неверное количество записей')
+
+
+def _report_ips(response):
+    if response.content.lstrip().startswith(b'<'):
+        try:
+            root = ElementTree.fromstring(response.content)
+        except ElementTree.ParseError:
+            raise GLPIError('Некорректный XML отчёта GLPI') from None
+        content = root.find('.//CONTENT')
+        if content is None:
+            raise GLPIError('Отсутствует CONTENT в отчёте GLPI')
+        for network in content.findall('NETWORKS'):
+            yield network.findtext('IPADDRESS')
+            yield network.findtext('IPADDRESS6')
+    else:
+        report = _read_json(response)
+        if not isinstance(report, dict) or not isinstance(report.get('content'), dict):
+            raise GLPIError('Отсутствует content в отчёте GLPI')
+        for network in report['content'].get('networks', []):
+            yield network.get('ipaddress')
+            yield network.get('ipaddress6')
+
+
+def _normalize_name(value):
+    return (value or '').strip().rstrip('.').casefold()
+
+
+def _normalize_ip(value):
+    try:
+        address = ip_interface(str(value).strip()).ip
+    except ValueError:
+        return None
+    if not (address.is_loopback or address.is_link_local or address.is_unspecified or address.is_multicast):
+        return address
+    return None
+
+
+def _inventory_keys(logger):
+    missing = missing_glpi_settings()
+    if missing:
+        raise GLPIError(f'В PLUGINS_CONFIG укажите {", ".join(missing)}')
+
+    names, addresses, computer_ids = set(), set(), set()
+    missing_reports = 0
+    with requests.Session() as session:
+        client = GLPIClient(session, settings.PLUGINS_CONFIG['netbox_obudozer'])
+        for computer in client.items('Assets/Computer'):
+            if computer.get('is_deleted') or computer.get('is_template'):
+                continue
+            computer_ids.add(str(computer['id']))
+            name = _normalize_name(computer['name'])
+            if name:
+                names.add(name)
+
+        for agent in client.items('Inventory/Agent'):
+            if agent['itemtype'] != 'Computer' or str(agent['items_id']) not in computer_ids:
+                continue
+            report = client.get(f"Inventory/Agent/{agent['id']}/InventoryFile", allow_missing=True)
+            if report is None:
+                missing_reports += 1
+                values = [agent.get('remote_address')]
+            else:
+                values = _report_ips(report)
+            for value in values:
+                address = _normalize_ip(value)
+                if address is not None:
+                    addresses.add(address)
+
+    if missing_reports:
+        logger.warning(f'Нет отчёта у {missing_reports} агентов. Для них использован адрес подключения')
+    return names, addresses, len(computer_ids)
+
+
+def _vm_matches(vm, names, addresses):
+    if _normalize_name(vm.name) in names:
+        return True
+
+    ip_values = [(vm.custom_field_data or {}).get('ip_address')]
+    ip_values.extend(ip.address for ip in (vm.primary_ip4, vm.primary_ip6) if ip is not None)
+    for interface in vm.interfaces.all():
+        ip_values.extend(ip.address for ip in interface.ip_addresses.all())
+    return any(_normalize_ip(value) in addresses for value in ip_values)
+
+
+def sync_glpi_agents(logger):
+    names, addresses, computer_count = _inventory_keys(logger)
+    logger.info(f'Получено компьютеров из GLPI — {computer_count}')
+
+    stats = {'matched': 0, 'unmatched': 0, 'updated': 0}
+    with transaction.atomic():
+        ensure_glpi_agent_field()
+        vms = (
+            VirtualMachine.objects.order_by('pk').select_for_update(of=('self',))
+            .select_related('primary_ip4', 'primary_ip6').prefetch_related('interfaces__ip_addresses')
+        )
+        for vm in vms.iterator(chunk_size=500):
+            matched = _vm_matches(vm, names, addresses)
+            stats['matched' if matched else 'unmatched'] += 1
+            vm.custom_field_data = vm.custom_field_data or {}
+            if vm.custom_field_data.get(GLPI_AGENT_FIELD) is not matched:
+                vm.custom_field_data[GLPI_AGENT_FIELD] = matched
+                vm.save(update_fields=['custom_field_data', 'last_updated'])
+                stats['updated'] += 1
+
+    return stats

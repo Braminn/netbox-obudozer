@@ -21,6 +21,7 @@ from extras.models import CustomField, CustomFieldChoiceSet
 # заполненное значение НЕ перезаписывается (см. sync.ensure_restore_order_default).
 RESTORE_ORDER_FIELD = 'vm_restore_order'
 RESTORE_ORDER_DEFAULT = '3'
+GLPI_AGENT_FIELD = 'glpi_agent_installed'
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -181,10 +182,31 @@ def _ensure_obu_services_field():
     return field
 
 
-def ensure_vm_custom_fields():
-    """Создаёт и привязывает к VirtualMachine все поля плагина."""
+def _bind_vm_fields(fields):
     from virtualization.models import VirtualMachine
 
+    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
+    for field in fields:
+        if not field.object_types.filter(pk=vm_ct.pk).exists():
+            field.object_types.add(vm_ct)
+
+
+def ensure_glpi_agent_field():
+    field, _ = CustomField.objects.get_or_create(name=GLPI_AGENT_FIELD, defaults={
+        'label': 'Агент GLPI установлен',
+        'type': 'boolean',
+        'description': 'ВМ найдена в инвентаризации GLPI по имени или IP-адресу',
+        'required': False,
+        'ui_visible': 'always',
+        'ui_editable': 'no',
+    })
+    if field.type != 'boolean':
+        raise ValueError(f'Поле {GLPI_AGENT_FIELD} должно иметь тип boolean')
+    _bind_vm_fields([field])
+
+
+def ensure_vm_custom_fields():
+    """Создаёт и привязывает к VirtualMachine поля синхронизации с vCenter и услуг."""
     fields = [
         CustomField.objects.get_or_create(name=name, defaults=defaults)[0]
         for name, defaults in _VM_FIELDS_SPEC
@@ -192,10 +214,7 @@ def ensure_vm_custom_fields():
     fields.append(_ensure_restore_order_field())
     fields.append(_ensure_obu_services_field())
 
-    vm_ct = ContentType.objects.get_for_model(VirtualMachine)
-    for field in fields:
-        if vm_ct not in field.object_types.all():
-            field.object_types.add(vm_ct)
+    _bind_vm_fields(fields)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
